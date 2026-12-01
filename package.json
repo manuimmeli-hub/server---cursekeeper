@@ -1,11 +1,7 @@
 {
-  "name": "cursekeeper-server",
-  "version": "0.38.1",
-  "private": true,
-  "scripts": {
-    "start": "node server.js"
-  },
-  "dependencies": {
-    "ws": "^8.18.0"
-  }
+  "game": "Cursekeeper",
+  "status": "online",
+  "version": "0.39",
+  "lobbies": 0,
+  "accountConfigured": true
 }
