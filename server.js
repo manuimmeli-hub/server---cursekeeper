@@ -1,187 +1,391 @@
-const http = require("http");
-const crypto = require("crypto");
-const { WebSocketServer } = require("ws");
+const http=require('http'), crypto=require('crypto');
+const {WebSocketServer}=require('ws');
+const rooms=new Map();
+const server=http.createServer((req,res)=>{res.setHeader('Content-Type','application/json');res.end(JSON.stringify({game:'Cursekeeper',status:'online',version:'0.36',lobbies:rooms.size}));});
+const wss=new WebSocketServer({server,maxPayload:4096});
+const send=(s,o)=>{if(s.readyState===1)s.send(JSON.stringify(o));};
+const broadcast=(r,o)=>r.players.forEach(p=>send(p.socket,o));
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const number=(v,d,a,b)=>Number.isFinite(v)?clamp(Math.round(v),a,b):d;
+const list=r=>r.players.map(({id,name,team,x,y,hp,weapon})=>({id,name,team,x,y,hp,weapon}));
+const update=r=>broadcast(r,{type:'lobby',code:r.code,mode:r.mode,max:r.max,host:r.players[0]?.id,settings:r.settings,players:list(r),running:r.running});
 
-const lobbies = new Map();
+function leave(s){
+  const r=rooms.get(s.room);
+  s.room=null;
+  if(!r)return;
+  r.players=r.players.filter(p=>p.socket!==s);
+  if(!r.players.length)rooms.delete(r.code);
+  else update(r);
+}
 
-const server = http.createServer((req, res) => {
-  res.writeHead(200, {
-    "Content-Type": "application/json"
+function add(s,r,name){
+  s.room=r.code;
+  r.players.push({
+    socket:s,
+    id:s.id,
+    name:String(name||'Player').slice(0,20),
+    team:r.mode==='teams'?r.players.length%2:-1,
+    x:0,y:0,hp:100,weapon:0,
+    dx:0,dy:0,ax:0,ay:0,last:0,cool:0
   });
-  res.end(JSON.stringify({
-    game: "Cursekeeper",
-    status: "online",
-    lobbies: lobbies.size
-  }));
+  update(r);
+}
+
+const rules=d=>({
+  hp:number(d.hp,100,50,250),
+  skill:number(d.skill,0,0,10),
+  loot:number(d.loot,10,5,20),
+  zone:d.zone!==false
 });
 
-const wss = new WebSocketServer({
-  server,
-  maxPayload: 8192
-});
+const weapons=[
+  {damage:17,delay:.35,speed:480,count:1},
+  {damage:11,delay:.65,speed:420,count:4},
+  {damage:39,delay:.75,speed:650,count:1},
+  {damage:9,delay:.15,speed:560,count:1},
+  {damage:28,delay:.55,speed:620,count:1},
+  {damage:16,delay:.48,speed:530,count:2},
+  {damage:42,delay:.85,speed:300,count:1}
+];
 
-function send(socket, data) {
-  if (socket.readyState === 1) {
-    socket.send(JSON.stringify(data));
-  }
-}
+function start(r){
+  r.running=true;
+  r.time=0;
+  r.nextLoot=r.settings.loot;
+  r.bullets=[];
+  r.drops=[];
 
-function broadcast(lobby, data) {
-  for (const player of lobby.players) {
-    send(player.socket, data);
-  }
-}
-
-function updateLobby(lobby) {
-  broadcast(lobby, {
-    type: "lobby_update",
-    code: lobby.code,
-    mode: lobby.mode,
-    maxPlayers: lobby.maxPlayers,
-    host: lobby.players[0]?.id,
-    players: lobby.players.map(p => ({
-      id: p.id,
-      name: p.name,
-      team: p.team
-    }))
+  r.players.forEach((p,i)=>{
+    const a=i*2*Math.PI/r.players.length;
+    p.x=430*Math.cos(a);
+    p.y=180*Math.sin(a);
+    p.hp=r.settings.hp+r.settings.skill*5;
+    p.weapon=0;
+    p.dx=p.dy=p.ax=p.ay=0;
+    p.cool=0;
   });
+
+  update(r);
+  broadcast(r,{type:'start'});
 }
 
-function leave(socket) {
-  const lobby = lobbies.get(socket.lobby);
-  socket.lobby = null;
-  if (!lobby) return;
+function tick(r,dt){
+  if(!r.running)return;
+  r.time+=dt;
 
-  lobby.players = lobby.players.filter(
-    p => p.socket !== socket
+  const zone=r.settings.zone
+    ?Math.max(80,240-Math.max(0,r.time-35)*2)
+    :240;
+
+  for(const p of r.players){
+    if(p.hp<=0)continue;
+
+    if(Date.now()-p.last>350)
+      p.dx=p.dy=p.ax=p.ay=0;
+
+    p.x=clamp(
+      p.x+p.dx*(210+r.settings.skill*4)*dt,
+      -490,490
+    );
+
+    p.y=clamp(
+      p.y+p.dy*(210+r.settings.skill*4)*dt,
+      -230,230
+    );
+
+    if(Math.abs(p.y)>zone||Math.abs(p.x)>zone*2.1)
+      p.hp=Math.max(0,p.hp-9*dt);
+
+    p.cool-=dt;
+
+    const w=weapons[p.weapon];
+
+    if(p.cool<=0&&Math.hypot(p.ax,p.ay)>.1){
+      p.cool=w.delay;
+      const a=Math.atan2(p.ay,p.ax);
+
+      for(let i=0;i<w.count;i++){
+        const b=a+(i-(w.count-1)/2)*.16;
+
+        r.bullets.push({
+          x:p.x,
+          y:p.y,
+          vx:Math.cos(b)*w.speed,
+          vy:Math.sin(b)*w.speed,
+          owner:p.id,
+          team:p.team,
+          damage:w.damage*(1+r.settings.skill*.04),
+          life:1.5,
+          weapon:p.weapon
+        });
+      }
+    }
+
+    for(const d of r.drops){
+      if(!d.used&&Math.hypot(p.x-d.x,p.y-d.y)<24){
+        if(d.kind===-1){
+          p.hp=Math.min(
+            r.settings.hp+r.settings.skill*5,
+            p.hp+25
+          );
+        }else{
+          p.weapon=d.kind;
+        }
+        d.used=true;
+      }
+    }
+  }
+
+  r.drops=r.drops.filter(d=>!d.used);
+
+  if(r.time>=r.nextLoot){
+    r.nextLoot+=r.settings.loot;
+
+    if(r.drops.length<12){
+      r.drops.push({
+        x:(Math.random()-.5)*800,
+        y:(Math.random()-.5)*360,
+        kind:Math.random()<.45
+          ?-1
+          :1+Math.floor(Math.random()*6)
+      });
+    }
+  }
+
+  for(const b of r.bullets){
+    const ox=b.x,oy=b.y;
+
+    b.x+=b.vx*dt;
+    b.y+=b.vy*dt;
+    b.life-=dt;
+
+    for(const p of r.players){
+      if(
+        p.hp<=0||
+        p.id===b.owner||
+        (r.mode==='teams'&&p.team===b.team)
+      )continue;
+
+      const dx=b.x-ox,dy=b.y-oy;
+
+      const t=clamp(
+        ((p.x-ox)*dx+(p.y-oy)*dy)/
+        (dx*dx+dy*dy||1),
+        0,1
+      );
+
+      if(Math.hypot(
+        p.x-ox-t*dx,
+        p.y-oy-t*dy
+      )<18){
+        p.hp=Math.max(0,p.hp-b.damage);
+        b.life=0;
+        break;
+      }
+    }
+  }
+
+  r.bullets=r.bullets.filter(b=>
+    b.life>0&&
+    Math.abs(b.x)<510&&
+    Math.abs(b.y)<250
   );
 
-  if (!lobby.players.length) {
-    lobbies.delete(lobby.code);
-  } else {
-    updateLobby(lobby);
+  const alive=r.players.filter(p=>p.hp>0);
+
+  broadcast(r,{
+    type:'snapshot',
+    players:list(r),
+    bullets:r.bullets.map(({x,y,weapon})=>({
+      x,y,weapon
+    })),
+    drops:r.drops,
+    zone
+  });
+
+  if(
+    alive.length<=1||
+    (
+      r.mode==='teams'&&
+      new Set(alive.map(p=>p.team)).size<=1
+    )
+  ){
+    r.running=false;
+
+    broadcast(r,{
+      type:'result',
+      winner:alive.length
+        ?(r.mode==='teams'
+          ?`Team ${alive[0].team+1}`
+          :alive[0].name)
+        :'Draw'
+    });
+
+    update(r);
   }
 }
 
-function addPlayer(socket, lobby, name) {
-  const blue = lobby.players.filter(
-    p => p.team === 0
-  ).length;
-  const red = lobby.players.length - blue;
+wss.on('connection',s=>{
+  s.id=crypto.randomUUID();
+  s.room=null;
 
-  lobby.players.push({
-    socket,
-    id: socket.id,
-    name: String(name || "Player").slice(0, 20),
-    team: lobby.mode === "teams"
-      ? (blue <= red ? 0 : 1)
-      : -1
+  send(s,{
+    type:'connected',
+    id:s.id
   });
 
-  socket.lobby = lobby.code;
-  updateLobby(lobby);
-}
+  let last=0;
 
-wss.on("connection", socket => {
-  socket.id = crypto.randomUUID();
-  socket.lobby = null;
+  s.on('message',raw=>{
+    try{
+      const d=JSON.parse(raw);
+      if(!d||typeof d!=='object')return;
 
-  send(socket, {
-    type: "connected",
-    id: socket.id
-  });
+      const now=Date.now();
+      if(now-last<15)return;
+      last=now;
 
-  socket.on("message", raw => {
-    try {
-      const data = JSON.parse(raw.toString());
+      const r=rooms.get(s.room);
+      const p=r?.players.find(p=>p.socket===s);
+      const error=message=>send(s,{
+        type:'error',message
+      });
 
-      if (data.type === "ping") {
-        return send(socket, { type: "pong" });
-      }
+      switch(d.type){
 
-      if (data.type === "create_lobby") {
-        const mode = data.mode === "teams"
-          ? "teams" : "ffa";
+        case 'create_lobby':{
+          if(rooms.size>=100)
+            return error('Server full');
 
-        const maxPlayers = Number(data.maxPlayers);
+          const mode=d.mode==='teams'
+            ?'teams':'ffa';
 
-        if (
-          !Number.isInteger(maxPlayers) ||
-          maxPlayers < 2 ||
-          maxPlayers > 8 ||
-          (mode === "teams" && maxPlayers % 2)
-        ) {
-          return send(socket, {
-            type: "error",
-            message: "Invalid player count"
-          });
+          const max=number(d.maxPlayers,4,2,8);
+
+          if(mode==='teams'&&max%2)
+            return error('Even player count required');
+
+          leave(s);
+
+          let code;
+          do{
+            code=crypto.randomBytes(3)
+              .toString('hex').toUpperCase();
+          }while(rooms.has(code));
+
+          const n={
+            code,
+            mode,
+            max,
+            players:[],
+            settings:rules(d),
+            running:false
+          };
+
+          rooms.set(code,n);
+          add(s,n,d.name);
+          break;
         }
 
-        leave(socket);
+        case 'join_lobby':{
+          const n=rooms.get(
+            String(d.code).trim().toUpperCase()
+          );
 
-        let code;
-        do {
-          code = crypto.randomBytes(3)
-            .toString("hex").toUpperCase();
-        } while (lobbies.has(code));
+          if(
+            !n||
+            n.running||
+            n.players.length>=n.max
+          )return error('Lobby unavailable');
 
-        const lobby = {
-          code,
-          mode,
-          maxPlayers,
-          players: []
-        };
+          if(n===r)return;
 
-        lobbies.set(code, lobby);
-        addPlayer(socket, lobby, data.name);
-      }
-
-      if (data.type === "join_lobby") {
-        const code = String(data.code || "")
-          .trim().toUpperCase();
-
-        const lobby = lobbies.get(code);
-
-        if (!lobby) {
-          return send(socket, {
-            type: "error",
-            message: "Lobby not found"
-          });
+          leave(s);
+          add(s,n,d.name);
+          break;
         }
 
-        if (socket.lobby === code) return;
+        case 'leave_lobby':
+          leave(s);
+          break;
 
-        if (lobby.players.length >= lobby.maxPlayers) {
-          return send(socket, {
-            type: "error",
-            message: "Lobby is full"
-          });
-        }
+        case 'settings':
+          if(r&&!r.running&&r.players[0]===p){
+            r.settings=rules(d);
+            update(r);
+          }
+          break;
 
-        leave(socket);
-        addPlayer(socket, lobby, data.name);
+        case 'team':
+          if(r&&!r.running&&r.mode==='teams'&&p){
+            p.team=number(d.team,0,0,1);
+            update(r);
+          }
+          break;
+
+        case 'start':
+          if(r&&!r.running&&r.players[0]===p){
+            if(r.players.length<2)
+              return error('Need two players');
+
+            if(
+              r.mode==='teams'&&
+              r.players.filter(p=>p.team===0).length!==
+              r.players.filter(p=>p.team===1).length
+            )return error('Teams must be equal');
+
+            start(r);
+          }
+          break;
+
+        case 'input':
+          if(r?.running&&p){
+            for(const k of ['dx','dy','ax','ay']){
+              p[k]=Number.isFinite(d[k])
+                ?clamp(d[k],-1,1)
+                :0;
+            }
+
+            for(const pair of [
+              ['dx','dy'],
+              ['ax','ay']
+            ]){
+              const n=Math.max(
+                1,
+                Math.hypot(p[pair[0]],p[pair[1]])
+              );
+
+              p[pair[0]]/=n;
+              p[pair[1]]/=n;
+            }
+
+            p.last=now;
+          }
+          break;
+
+        case 'ping':
+          send(s,{type:'pong'});
+          break;
       }
-
-      if (data.type === "leave_lobby") {
-        leave(socket);
-        send(socket, { type: "left_lobby" });
-      }
-
-    } catch {
-      send(socket, {
-        type: "error",
-        message: "Invalid request"
+    }catch{
+      send(s,{
+        type:'error',
+        message:'Invalid request'
       });
     }
   });
 
-  socket.on("close", () => leave(socket));
-  socket.on("error", console.error);
+  s.on('close',()=>leave(s));
+  s.on('error',()=>leave(s));
 });
 
-server.listen(
-  process.env.PORT || 3000,
-  "0.0.0.0",
-  () => console.log("Cursekeeper multiplayer online")
-);
+setInterval(()=>{
+  for(const r of rooms.values())
+    tick(r,.05);
+},50);
 
+server.listen(
+  process.env.PORT||3000,
+  '0.0.0.0'
+);
